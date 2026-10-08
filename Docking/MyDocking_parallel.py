@@ -34,9 +34,10 @@ from chemplus.unicore import get_job_status
 from settings import (UCC_PATH, SERVER_EXECUTABLE, SERVER_WORK_DIR,
                       SERVER_PYTHONPATH, LOCAL_WORK_DIR, PROBE_DIR,
                       KEEP_RUNS, LOCAL_RECEPTOR, LOCAL_PDB_RECEPTOR, LOCAL_CONFIG,
-                      LOCAL_SDF, PARALLEL_SITES, resources_for)
+                      LOCAL_SDF, PARALLEL_SITES, resources_for, server_run_dir)
 
-from docking_common import test_ucc, fix_mgltools, new_run_dir, prune_old_runs, print_last_stderr
+from docking_common import (test_ucc, fix_mgltools, new_docking_run,
+                            prune_old_runs, print_last_stderr)
 from tools.split_sdf import split_sdf_by_weights
 
 
@@ -72,8 +73,12 @@ def run_parallel_docking():
     print(f"   Конфиг:   {LOCAL_CONFIG}")
 
     os.makedirs(LOCAL_WORK_DIR, exist_ok=True)
-    prune_old_runs(LOCAL_WORK_DIR, KEEP_RUNS)
-    run_dir = new_run_dir(LOCAL_WORK_DIR)
+    prune_old_runs(keep=KEEP_RUNS)
+    run = new_docking_run(
+        params={"sites": PARALLEL_SITES, "sdf": LOCAL_SDF},
+        inputs={"sdf": LOCAL_SDF, "receptor": LOCAL_RECEPTOR, "config": LOCAL_CONFIG},
+    )
+    run_dir = run.dir
     print(f"   Результаты: {run_dir}")
     print("-" * 60)
 
@@ -105,12 +110,17 @@ def run_parallel_docking():
     for s, split_path in zip(PARALLEL_SITES, split_paths):
         local_dir = os.path.join(run_dir, s["site_name"])
         os.makedirs(local_dir, exist_ok=True)
+        # Своя папка на кластере под КАЖДЫЙ сайт этого запуска. Раньше все
+        # задачи шли в общий SERVER_WORK_DIR: у SKIF_GRID_CIS и SKIF_GEO разные
+        # файловые системы, поэтому друг друга они не затирали, но два запуска
+        # подряд на ОДНОМ сайте — затирали.
+        server_dir = server_run_dir(run.id, s["site_name"])
         try:
             job_id_file = docking.unicore_dock(
                 ucc_path=UCC_PATH,
                 site_name=s["site_name"],
                 server_executable=SERVER_EXECUTABLE,
-                server_work_dir=SERVER_WORK_DIR,
+                server_work_dir=server_dir,
                 cpu_count=s["cpu_count"],
                 local_work_dir=local_dir,
                 local_receptor=LOCAL_RECEPTOR,
@@ -123,7 +133,8 @@ def run_parallel_docking():
             )
             print(f"[+] {s['site_name']}: задача принята, ID {os.path.basename(job_id_file)}")
             jobs.append({"site_name": s["site_name"], "job_id_file": job_id_file,
-                        "local_dir": local_dir, "status": "running", "failed": False})
+                        "local_dir": local_dir, "status": "running", "failed": False,
+                        "server_work_dir": server_dir})
         except Exception as e:
             print(f"[-] {s['site_name']}: ошибка при отправке: {e}")
             jobs.append({"site_name": s["site_name"], "job_id_file": None,
@@ -188,12 +199,41 @@ def run_parallel_docking():
     merged = merge_dockscores(jobs, run_dir)
     if merged:
         print(f"\n[+] Объединённый dockscore: {merged}")
+        run.add_output("dockscore", merged, type="csv_dockscore")
     else:
         print("\n[!] Ни один dockscore.csv не скачался — объединять нечего.")
+
+    # Паспорт запуска: какой сайт куда писал на кластере и чем закончил.
+    run.set_cluster(shards=[{k: j.get(k) for k in
+                             ("site_name", "job_id_file", "server_work_dir", "status")}
+                            for j in jobs])
+    run.finish("error" if any(j["failed"] for j in jobs) else "done")
 
     print(f"\n[DONE] Общее время: {time.time() - start:.0f} сек")
     print("=" * 60)
 
 
+def _parse_args():
+    """См. комментарий в MyDocking.py: без разбора argv `--help` не печатал
+    справку, а начинал настоящую отправку задач на кластер."""
+    import argparse
+    p = argparse.ArgumentParser(
+        description="Докинг одновременно на нескольких сайтах SKIF. Сайты и CPU — "
+                    "в PARALLEL_SITES (Docking/settings.py), аргументов нет.",
+        epilog="Отправка: python MyDocking_parallel.py",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dry-run", action="store_true",
+                   help="показать план деления лигандов и выйти, ничего не отправляя")
+    return p.parse_args()
+
+
 if __name__ == "__main__":
+    _args = _parse_args()
+    if _args.dry_run:
+        print("Сухой прогон — ничего не отправлено.")
+        for _s in PARALLEL_SITES:
+            _n, _pn = resources_for(_s["cpu_count"], _s["site_name"])
+            print(f"   {_s['site_name']}: {_s['cpu_count']} CPU ({_n} узла(ов) x {_pn})")
+        print(f"   Лиганды: {LOCAL_SDF}")
+        sys.exit(0)
     run_parallel_docking()

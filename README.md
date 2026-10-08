@@ -149,24 +149,24 @@ cluster jobs use the MPI stack installed on the cluster.
 
 ## 💻 Usage
 
-The pipeline is unified under main.py. You can run specific stages using the --mode argument.
+The pipeline is unified under `ML/main.py`. You can run specific stages using the --mode argument.
 
 ### 1. Data Preprocessing
 Filters the raw dataset, removes duplicates, calculates descriptors, and creates the vocabulary.
 ```bash
-python main.py --mode preprocess
+python ML/main.py --mode preprocess
 ```
 
 ### 2. Supervised Training
 Trains the CVAE on the processed dataset to learn chemical syntax.
 ```bash
-python main.py --mode train
+python ML/main.py --mode train
 ```
 
 ### 3. Reinforcement Learning
 Fine-tunes the decoder to maximize validity,novelty and diversity scores.
 ```bash
-python main.py --mode rl
+python ML/main.py --mode rl
 ```
 
 ### 4. Generation
@@ -175,9 +175,24 @@ Generates new molecules based on target energy.
 * `--energy`: Target binding energy (e.g., -10.0).
 * `--noise`: Variance factor for latent space sampling.
 ```bash
-python main.py --mode generate --samples 1000 --energy -12.0 --noise 0.2
+python ML/main.py --mode generate --samples 1000 --energy -12.0 --noise 0.2
 ```
-**Output:** A timestamped `outputs/novel_molecules_<date>.csv` containing only unique, novel molecules suitable for docking.
+**Output:** `runs/generate/<YYYY-MM-DD_HH-MM-SS>/novel_molecules.csv` — unique, novel
+molecules suitable for docking. Every run gets its own folder with a `run.json`
+recording the parameters, inputs and outputs that produced it.
+
+### 5. Screening (properties, ADMET, filtering)
+Between generation and docking, `Screening/` computes physchem descriptors, drug-likeness
+rules, and (optionally) ADMET endpoints, then ranks/filters a shortlist:
+```bash
+python Screening/compute_properties.py runs/generate/<run>/novel_molecules.csv
+python Screening/compute_admet.py runs/properties/<run>/novel_molecules_props.csv   # optional, needs admet-ai
+python Screening/filter_candidates.py runs/properties/<run>/novel_molecules_props.csv     --admet runs/admet/<run>/novel_molecules_props_admet.csv
+```
+
+Each of these writes into its own `runs/<stage>/<timestamp>/` folder instead of
+dropping files next to their input — which used to scatter screening results
+inside docking run folders.
 
 ---
 
@@ -196,8 +211,8 @@ python -m gui
 Opens a native window (via [pywebview](https://pywebview.flowrino.com/)) backed by
 a local FastAPI server. Highlights:
 
-- **Model library** — the main screen. `pre-trained/` is the built-in "default"
-  model; "Create model" makes an independent `models/<name>/` with its own
+- **Model library** — the main screen. `ML/pre-trained/` is the built-in "default"
+  model; "Create model" makes an independent `ML/models/<name>/` with its own
   vocabulary, weights, and logs (useful for trying a different scaffold from
   scratch without overwriting the original).
 - **Schema-driven forms** — every parameter shown is a plain Python `Param` in
@@ -208,8 +223,8 @@ a local FastAPI server. Highlights:
   training are listed as disabled cards with a one-line reason, so they're not
   forgotten and not silently absent.
 
-The GUI reads/writes the exact same files as the CLI (`pre-trained/`, `outputs/`,
-`Docking/results/`), so the two are interchangeable — use whichever fits the moment.
+The GUI reads/writes the exact same files as the CLI (`ML/pre-trained/` for weights,
+`runs/` for every result), so the two are interchangeable — use whichever fits the moment.
 
 ---
 
@@ -223,9 +238,12 @@ cd Docking
 python MyDocking.py
 ```
 
-The input is the 3D-conformer SDF in `outputs/`, produced from the generated molecules;
-the output is `Docking/results/dockscore.csv` with binding energies. Cluster settings live
-in `Docking/settings.py`; setup, workflow, and troubleshooting are documented in
+The input is the 3D-conformer SDF from the latest `runs/prepare_compounds/` run
+(resolved automatically, no path to edit); the output is
+`runs/dock_cluster/<timestamp>/dockscore.csv` with binding energies. **Each run also
+gets its own folder on the cluster** (`~/projects/docking/runs/<timestamp>/`), so two
+runs can no longer overwrite each other's intermediates server-side. Cluster settings
+live in `Docking/settings.py`; setup, workflow, and troubleshooting are documented in
 **[Docking/README.md](Docking/README.md)**.
 
 ---
@@ -234,40 +252,42 @@ in `Docking/settings.py`; setup, workflow, and troubleshooting are documented in
 
 ```text
 .
-├── main.py                       # Pipeline entry point (CLI)
-├── config.py                     # All ML paths, scaffold, RL reward weights
-├── utilities.py                  # Compat shim: old vocab.pkl points to this module
-├── requirements.txt              # Pinned dependencies (Python 3.12)
-├── src/
-│   ├── model.py                  # PyTorch model definition (HeteroEncoderCVAE)
-│   ├── data_preprocessing.py     # Cleaning, filtering, tokenizing
-│   ├── train.py                  # Supervised learning (Stage 1)
-│   ├── rl_train.py               # Reinforcement learning (Stage 2)
-│   ├── generate.py               # Generation of novel molecules
-│   ├── analysis.py               # Post-generation property analysis
-│   └── utilities.py              # SmilesTokenizer, plotting, reward functions
+├── core/                         # Shared layer: where things live, what a run is
+│   ├── paths.py                  # The single definition of the repo root
+│   └── runs.py                   # One run = one folder + run.json
+├── ML/                           # Generative model
+│   ├── main.py                   # Pipeline entry point (CLI)
+│   ├── config.py                 # ML paths, scaffold, RL reward weights
+│   ├── utilities.py              # Compat shim: old vocab.pkl points to this module
+│   ├── data/dataset.csv          # Input raw data: SMILES and Energy
+│   ├── src/                      # model, data_preprocessing, train, rl_train,
+│   │                             # generate, analysis, utilities
+│   ├── pre-trained/              # Checkpoints, vocab, scaler, training logs
+│   └── models/                   # Extra models created from the GUI (gitignored)
+├── Screening/                    # Descriptors, ADMET, filtering — code only
+├── Docking/                      # Docking on SKIF — has its own README
+├── MD/                           # Molecular dynamics after filtering (AmberTools)
+├── HPLib/                        # Packaged snapshot of the screening/docking lib
 ├── gui/                          # Desktop app — see "Desktop GUI" above
-│   ├── server.py                 # FastAPI routes
-│   ├── schema.py                 # Form definitions for every stage
-│   ├── registry.py               # Model library (pre-trained/ + models/<name>/)
-│   ├── jobs.py / runner.py       # Background job queue and subprocess entry
-│   └── static/                   # HTML/CSS/vanilla JS — no build step
-├── models/                       # Extra models created from the GUI (gitignored)
-├── data/
-│   └── dataset.csv               # Input raw data: SMILES and Energy
-├── pre-trained/                  # Checkpoints, vocab, scaler, training logs
-├── outputs/                      # Generated molecules and derived SDF/CSV
-├── figures/                      # Property distributions and ADMET plots
-├── scripts/
-│   ├── add_mol_id.py             # Adds a sequential `Mol ID` column to a CSV
-│   ├── compute_properties.py     # RDKit descriptors, drug-likeness rules, alerts
-│   ├── compute_admet.py          # ADMET/toxicity endpoints (needs `admet-ai`)
-│   └── filter_candidates.py      # Merges everything, filters, ranks a shortlist
-└── Docking/                      # Docking on the SKIF cluster — has its own README
+├── tools/
+│   └── migrate_to_runs.py        # Record of how the old layout was reorganised
+├── runs/                         # EVERY result — one folder per run (gitignored)
+│   └── <stage>/<YYYY-MM-DD_HH-MM-SS>/
+│       ├── run.json              # stage, params, inputs, outputs, status
+│       ├── ...                   # the files themselves
+│       └── figures/              # plots produced by that run
+└── requirements.txt              # Pinned dependencies (Python 3.12)
 ```
 
-Paths are resolved through `config.py` relative to the project root, so the
-pipeline runs from any working directory — both the CLI and the GUI.
+Paths are resolved through `core/paths.py`, so the pipeline runs from any working
+directory — CLI and GUI alike. `ML/config.py` and `Docking/settings.py` both take the
+repo root from there instead of deriving it separately, which used to mean `PROJECT_DIR`
+was `ML/` in one file and the repo root in the other.
 
-Generated artifacts (`.venv/`, `__pycache__/`, `ucc.log`, `Docking/results/`,
-intermediate SDF/CSV in `outputs/`) are excluded via `.gitignore`.
+Results never accumulate in a shared directory: every stage asks `core.runs.new_run()`
+for its own folder. Nothing is deleted automatically except UCC's own scratch output
+(`.properties`, `.stdout`, `.u`) — `dockscore.csv`, docked poses and `run.json` are
+always kept.
+
+Generated artifacts (`.venv/`, `__pycache__/`, `*.log`, `runs/`) are excluded via
+`.gitignore`.

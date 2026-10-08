@@ -1,0 +1,16 @@
+# conda env create -f environment.yaml && conda activate md
+#
+# AmberTools - бесплатный open-source набор (tleap, sander, cpptraj,
+# MMPBSA.py, antechamber, parmchk2), не путать с платным Amber/pmemd.
+# ~2-3 ГБ, установка небыстрая (много компилируемых зависимостей).
+name: md
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - ambertools=23
+  - rdkit
+  - pandas
+  - numpy
+  - matplotlib
+  - openbabel

@@ -63,8 +63,17 @@ def split_sdf_by_weights(input_path, output_paths, weights):
 
 
 if __name__ == "__main__":
+    USAGE = ("Использование: python split_sdf.py вход.sdf выход1.sdf:вес1 "
+             "выход2.sdf:вес2 ...\n\n"
+             "Делит SDF между сайтами пропорционально весам (взвешенный\n"
+             "round-robin), сохраняя молекулы целиком.")
+    # --help должен возвращать 0: иначе любая обвязка, опрашивающая точки\n
+    # входа справкой, считает скрипт сломанным.
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(USAGE)
+        sys.exit(0)
     if len(sys.argv) < 3:
-        print("Использование: python split_sdf.py вход.sdf выход1.sdf:вес1 выход2.sdf:вес2 ...")
+        print(USAGE)
         sys.exit(1)
 
     input_path = sys.argv[1]

@@ -1,0 +1,12 @@
+Production, NPT, no restraints - 50 ns (nstlim=25e6 * dt=2fs), кадр каждые
+10 пс (ntwx=5000 * 2fs) -> 5000 кадров, 100 кадров/нс (frames_per_ns в
+analyze.py и в chemplus.md.* должен совпадать с этой арифметикой). Длину и
+частоту записи под свою задачу поменять можно, но тогда поменяй и в analyze.py.
+ &cntrl
+  imin=0, irest=1, ntx=5,
+  nstlim=25000000, dt=0.002,
+  ntc=2, ntf=2,
+  cut=10.0, ntb=2, ntp=1, taup=2.0,
+  ntpr=5000, ntwx=5000, ntwr=25000,
+  ntt=3, gamma_ln=2.0, temp0=300.0, ig=-1,
+ /

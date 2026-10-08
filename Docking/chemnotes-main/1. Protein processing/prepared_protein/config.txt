@@ -13,4 +13,4 @@ size_z = 21.8
 
 num_modes = 9
 energy_range = 3.0
-exhaustiveness = 25
+exhaustiveness = 100

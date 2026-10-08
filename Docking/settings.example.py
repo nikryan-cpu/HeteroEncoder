@@ -15,6 +15,7 @@ settings.py в .gitignore (личный логин на кластере и ло
 """
 
 import os
+import sys
 
 # ============================================================
 # КЛАСТЕР
@@ -51,26 +52,44 @@ PARALLEL_SITES = [
 # ============================================================
 DOCKING_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(DOCKING_DIR)
+
+# Корень репозитория и папки запусков — из core/paths.py, а не заново отсюда.
+# Внимание на ловушку: PROJECT_DIR ЗДЕСЬ означает корень репозитория, а
+# PROJECT_DIR в ML/config.py означает саму ML/. Раньше это был самый вероятный
+# источник ошибок в новом коде; теперь общий корень один и лежит в core.paths.
+sys.path.insert(0, PROJECT_DIR)
+from core import paths as _paths  # noqa: E402
 PROTEIN_DIR = os.path.join(DOCKING_DIR, "chemnotes-main", "1. Protein processing", "prepared_protein")
 
-LOCAL_WORK_DIR = os.path.join(DOCKING_DIR, "results")
+# Запуски докинга лежат в общей папке результатов проекта, рядом с запусками
+# остальных стадий: runs/dock_cluster/<ГГГГ-ММ-ДД_ЧЧ-ММ-СС>/. Старые папки
+# Docking/results/<дата> продолжают читаться (core/paths.py: LEGACY_RUN_ROOTS),
+# поэтому уже посчитанные запуски не теряются.
+LOCAL_WORK_DIR = _paths.stage_dir("dock_cluster")
 
-# Вывод служебной задачи-проверки MGLTools. Отдельно от результатов, потому что
-# UCC называет файлы по UUID задачи и в общей папке они копятся при каждом
-# запуске. Очищается перед каждой проверкой.
-PROBE_DIR = os.path.join(LOCAL_WORK_DIR, "_probe")
+# Вывод служебной задачи-проверки MGLTools. Лежит ВНЕ папок запусков: это не
+# запуск пайплайна, в граф попадать не должен, а UCC называет файлы по UUID
+# задачи, и в общей папке они копились бы с каждым запуском.
+PROBE_DIR = os.path.join(_paths.SCRATCH_ROOT, "probe")
 
-# Сколько последних запусков докинга хранить в results/.
-# Более старые тройки <uuid>.properties/.stdout/.stderr и их .u/.job удаляются
-# при старте нового запуска. dockscore.csv, *_docked.sdf.gz и файлы белка
-# не трогаются никогда.
+# Сколько последних запусков хранить ПОЛНОСТЬЮ. У более старых удаляется только
+# служебный вывод UCC (.properties/.stdout/.u) — dockscore.csv, *_docked.sdf.gz,
+# .stderr и .job не трогаются никогда.
+# Раньше здесь стояло то же обещание, но prune_old_runs сносил папку целиком
+# через shutil.rmtree, то есть вместе с результатами. Теперь обещание правдиво,
+# см. core/runs.py: PRUNABLE_SUFFIXES.
 KEEP_RUNS = 5
 LOCAL_RECEPTOR = os.path.join(PROTEIN_DIR, "3WZD_cleaned.pdbqt")
 LOCAL_PDB_RECEPTOR = os.path.join(PROTEIN_DIR, "3WZD_cleaned.pdb")
 LOCAL_CONFIG = os.path.join(PROTEIN_DIR, "config.txt")
-# Лиганды приезжают из ML-пайплайна: outputs/ — его папка результатов.
-# Впиши имя своего файла, полученного на стадии "Подготовка соединений".
-LOCAL_SDF = os.path.join(PROJECT_DIR, "outputs", "protonated_prepared_passed_3D_<дата>.sdf")
+# Лиганды приезжают из подготовки соединений: берётся SDF последнего запуска
+# runs/prepare_compounds/. Раньше здесь стоял жёстко вписанный путь, и он
+# разъехался с реальностью — указывал внутрь вендоренного дерева нотбуков
+# chemnotes-main, хотя и комментарий рядом, и settings.example.py обещали
+# ML/outputs/. Теперь путь не может устареть.
+# Чтобы взять конкретный файл вместо последнего — пропиши его здесь строкой.
+from core import runs as _runs  # noqa: E402
+LOCAL_SDF = _runs.latest_output("prepare_compounds", role="sdf") or ""
 
 # Источник истины для правок и генерируемая из него копия для кластера.
 CHEMPLUS_SRC = os.path.join(DOCKING_DIR, "chemplus-main", "src", "chemplus")
@@ -81,6 +100,25 @@ CHEMPLUS_LOCAL = os.path.join(DOCKING_DIR, "chemplus_local")
 # ============================================================
 SERVER_HOME = "/home/" + CLUSTER_USER
 SERVER_DOCK_DIR = SERVER_HOME + "/projects/docking"
+
+
+def server_run_dir(run_id, site_name=None):
+    """Папка ЗАПУСКА на кластере: ~/projects/docking/runs/<run_id>[_<САЙТ>].
+
+    Ради этого затевался пункт 1. Раньше server_work_dir был один на все
+    запуски (SERVER_WORK_DIR), и chemplus.vina.dockscore писал туда
+    dockscore.csv (строка 566), а также папки <sdf>_pdbqt/, <sdf>_docked/,
+    <sdf>_top_model/ и <sdf>_<метод>_results/ каждой скоринг-функции
+    (строки 466-470). Два запуска на одном сайте затирали друг друга.
+
+    Менять chemplus не нужно: unicore_dock уже принимает server_work_dir
+    параметром, а _read_job_args восстанавливает --work_dir из .job-файла,
+    поэтому скачивание, прогресс и heartbeat продолжают находить свои файлы
+    сами. Суффикс сайта нужен для параллельного докинга: у SKIF_GRID_CIS и
+    SKIF_GEO разные ФС, но имя папки удобнее держать говорящим.
+    """
+    name = run_id if site_name is None else "{}_{}".format(run_id, site_name)
+    return SERVER_WORK_DIR.rstrip("/") + "/runs/" + name
 
 # Куда tools/sync_cluster.py заливает chemplus_local.
 SERVER_CHEMPLUS_URL = f"u6://{SITE_NAME}/Home/projects/docking/chemplus_local"

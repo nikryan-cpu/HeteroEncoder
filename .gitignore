@@ -12,32 +12,40 @@ ucc.log
 # --- транскрипты сессий ИИ-агентов ---
 session-*.md
 
-# --- артефакты запусков докинга ---
-# .u/.job — конфиги задач, .properties/.stdout/.stderr — вывод UCC
-Docking/results/
+# --- результаты всех запусков ---
+# runs/<стадия>/<дата_время>/ — одна папка на запуск: и вывод UCC
+# (.u/.job/.properties/.stdout/.stderr), и сами результаты, и графики.
+# Раньше здесь было девять отдельных правил на ML/outputs/* плюс
+# Docking/results/ плюс figures/ — теперь всё это одна папка.
+runs/
 results/
 
 # генерируется Docking/tools/sync_cluster.py из chemplus-main/src
 Docking/chemplus_local/
 
-# --- результаты генерации и промежуточные данные ---
-# data/dataset.csv и pre-trained/*.pth отслеживаются намеренно
-outputs/*.sdf
-outputs/sdf_log.csv
-outputs/prepared_*.csv
-outputs/protonated_*.csv
-outputs/novel_molecules_*.csv
-outputs/shortlist_*.csv
-outputs/local_dock/
+# --- ML: отслеживаются только данные и веса ---
+# ML/data/dataset.csv и ML/pre-trained/*.pth — намеренно в репозитории.
+# Результаты генерации теперь в runs/generate/, см. правило runs/ выше.
 
 # --- десктопный GUI: не публикуется, пока не готов ---
 # убери эту строку, когда решишь выложить gui/ — остальные записи ниже
-# (gui/runs/, models/) уже настроены на этот случай и не изменятся
+# (gui/runs/, ML/models/) уже настроены на этот случай и не изменятся
 gui/
 
 # состояние фоновых задач и модели, созданные через "Создать модель"
 gui/runs/
-models/
+ML/models/
+
+# --- логи smoke-тестов докинга ---
+# правило *.log выше их НЕ ловит: smoketest.py/scoring_smoketest.py пишут
+# вывод в smoketest_<сайт>_<функция>_log.txt, то есть с расширением .txt
+Docking/smoketest_*_log.txt
+
+# --- ручные бэкапы промежуточных таблиц ---
+*.csv.bak
+
+# --- манифесты удаления (что и когда было снесено при уборке) ---
+.cleanup/
 
 # --- инструменты и локальные секреты ---
 # .claude/ и CLAUDE.md — служебные файлы Claude Code, не для публикации

@@ -43,6 +43,10 @@ import stat
 import argparse
 from datetime import datetime
 
+from chemplus.vina import mpi_pool
+
+DEFAULT_STALL_TIMEOUT_S = 900
+
 
 def create_parser():
     """
@@ -69,6 +73,9 @@ def create_parser():
     parser.add_argument('--out_dir', required=True, help="Path to the directory for docked ligands (path/to/out/dir)")
     parser.add_argument('--log_file', required=True, help="Path to log file. (/path/to/log.txt)")
     parser.add_argument('--rewrite', action='store_true', help="Whether to rewrite output files if docking was performed earlier.")
+    parser.add_argument('--heartbeat_file', default=None, help="Path to heartbeat file (progress + liveness)")
+    parser.add_argument('--stall_timeout', type=float, default=DEFAULT_STALL_TIMEOUT_S,
+                        help="Seconds to wait for ANY worker response before aborting as stalled")
 
     return parser
 
@@ -165,6 +172,7 @@ def main():
     ligs_queue = queue.Queue()
 
     if rank_p == 0:
+        done_count = 0
         try:
             if not os.path.exists(os.path.dirname(log_file_path)):
                 os.makedirs(os.path.dirname(log_file_path))
@@ -206,22 +214,37 @@ def main():
                 ligs_queue.put(_)
 
             ligs_num = ligs_queue.qsize()
+            if args.heartbeat_file:
+                mpi_pool.write_heartbeat(args.heartbeat_file, done_count, ligs_num, extra={"stage": "docking"})
 
             for rank in range(1, min(size_p, ligs_num + 1)):
                 comm.send(ligs_queue.get(), dest=rank, tag=1) # tag = 1 - do your job
 
             while not ligs_queue.empty():
-                result_message = comm.recv(source=MPI.ANY_SOURCE, tag=MPI.ANY_TAG, status=status)
+                # recv_with_stall_timeout вместо блокирующего comm.recv - если ни
+                # один воркер не ответит за stall_timeout (упал молча, без ответа),
+                # прогон падает с понятной причиной вместо вечного зависания.
+                result_message, status = mpi_pool.recv_with_stall_timeout(
+                    comm, stall_timeout_s=args.stall_timeout,
+                    heartbeat_file=args.heartbeat_file, progress=lambda: (done_count, ligs_num))
                 log_file = open(log_file_path, 'a')
                 log_file.write(result_message + '\n')
                 log_file.close()
-                comm.send(ligs_queue.get(), dest=status.source, tag=1)
+                done_count += 1
+                if args.heartbeat_file:
+                    mpi_pool.write_heartbeat(args.heartbeat_file, done_count, ligs_num, extra={"stage": "docking"})
+                comm.send(ligs_queue.get(), dest=status.Get_source(), tag=1)
 
             for rank in range(1, min(size_p, ligs_num + 1)):  # min(wish_num_proc, size_p)
-                result_message = comm.recv(source=MPI.ANY_SOURCE, tag=MPI.ANY_TAG, status=status)
+                result_message, status = mpi_pool.recv_with_stall_timeout(
+                    comm, stall_timeout_s=args.stall_timeout,
+                    heartbeat_file=args.heartbeat_file, progress=lambda: (done_count, ligs_num))
                 log_file = open(log_file_path, 'a')
                 log_file.write(result_message + '\n')
                 log_file.close()
+                done_count += 1
+                if args.heartbeat_file:
+                    mpi_pool.write_heartbeat(args.heartbeat_file, done_count, ligs_num, extra={"stage": "docking"})
 
             for rank in range(1, size_p):
                 comm.send(-1, dest=rank, tag=kill_tag)  # tag = kill_tag - finish your job
@@ -229,8 +252,16 @@ def main():
             log_file = open(log_file_path, 'a')
             log_file.write('\n--------------------------------------------FINISHED------------------------------------------------\n')
             log_file.close()
+            if args.heartbeat_file:
+                mpi_pool.write_heartbeat(args.heartbeat_file, done_count, ligs_num, extra={"stage": "docking", "finished": True})
             print("Docking finished successfully!")
-        except:
+        except Exception as e:
+            log_file = open(log_file_path, 'a')
+            log_file.write('STALLED/ERROR: {0}\n'.format(e))
+            log_file.close()
+            if args.heartbeat_file:
+                mpi_pool.write_heartbeat(args.heartbeat_file, done_count, None,
+                                         extra={"stage": "docking", "error": str(e)})
             for rank in range(1, size_p):
                 comm.send(-1, dest=rank, tag=kill_tag)
             raise

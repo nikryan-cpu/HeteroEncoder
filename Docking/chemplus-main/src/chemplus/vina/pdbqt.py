@@ -9,7 +9,7 @@ PDBQT (Protein Data Bank, Partial Charges, Atom Types) - расширение ф
 - Информацию о ротируемых связях
 
 Функции этого модуля:
-1. Конвертация PDB → PDBQT (через prepare_receptor4.py для белков)
+1. Конвертация PDB → PDBQT лигандов (через prepare_ligand4.py)
 2. Проверка и исправление ротируемых связей
 3. Фильтрация молекул с избыточным количеством связей
 4. Извлечение лучшей позы из результатов докинга
@@ -38,33 +38,37 @@ from sys import platform
 from rdkit import Chem
 
 
-def _prepare_receptor4_path(mgl_python):
+def _mgltools_utility_path(mgl_python, script_name):
     """
-    prepare_receptor4.py входит в штатную поставку MGLTools (AutoDockTools) —
-    берём его оттуда, а не из приватной копии в chemnotes-main. Раньше путь
-    был константой, посчитанной смещением от __file__ этого модуля в
-    расчёте на локальную вложенность Docking/chemplus-main/src/chemplus/vina/;
-    на кластере chemplus_local/ (см. tools/sync_cluster.py) той же глубины,
-    но chemnotes-main туда не заливается вообще — офсет попадал в
-    ~/projects/chemnotes-main, а он либо битый симлинк (SKIF_GRID_CIS,
-    указывает на исчезнувший /share/bio/data/chemnotes-main), либо
-    отсутствует (SKIF_GEO). Итог — конвертация PDB->PDBQT падала на каждой
-    молекуле с "No such file or directory". Ищем скрипт рядом с mgl_python
-    (.../bin/pythonsh -> .../MGLToolsPckgs/AutoDockTools/Utilities24/) —
+    Скрипты MGLTools (AutoDockTools) - берём их из штатной поставки, а не из
+    приватной копии в chemnotes-main. Раньше путь был константой, посчитанной
+    смещением от __file__ этого модуля в расчёте на локальную вложенность
+    Docking/chemplus-main/src/chemplus/vina/; на кластере chemplus_local/ (см.
+    tools/sync_cluster.py) той же глубины, но chemnotes-main туда не заливается
+    вообще - офсет попадал в ~/projects/chemnotes-main, а он либо битый симлинк
+    (SKIF_GRID_CIS, указывает на исчезнувший /share/bio/data/chemnotes-main),
+    либо отсутствует (SKIF_GEO). Итог - конвертация PDB->PDBQT падала на
+    каждой молекуле с "No such file or directory". Ищем скрипт рядом с
+    mgl_python (.../bin/pythonsh -> .../MGLToolsPckgs/AutoDockTools/Utilities24/) -
     так путь верен на любом сайте, где вообще нашёлся MGLTools.
     """
     mgltools_root = os.path.dirname(os.path.dirname(os.path.realpath(mgl_python)))
-    return os.path.join(mgltools_root, "MGLToolsPckgs", "AutoDockTools", "Utilities24", "prepare_receptor4.py")
+    return os.path.join(mgltools_root, "MGLToolsPckgs", "AutoDockTools", "Utilities24", script_name)
 
 
 def pdb_to_pdbqt(pdb_file, pdbqt_file, mgl_python, overwrite=True, silent=False, timeout=300):
     """
-    Конвертировать один PDB файл в PDBQT формат для AutoDock Vina.
+    Конвертировать один PDB файл ЛИГАНДА в PDBQT формат для AutoDock Vina.
 
-    Использует MGLTools скрипт prepare_receptor4.py для добавления:
-    - Атомных типов
-    - Частичных зарядов
-    - Информации о ротируемых связях
+    Использует MGLTools скрипт prepare_ligand4.py для добавления:
+    - Атомных типов и частичных зарядов
+    - Иерархии ROOT/BRANCH и информации о ротируемых связях
+
+    (Раньше здесь ошибочно вызывался prepare_receptor4.py - он готовит жёсткие
+    рецепторы и не пишет ROOT/BRANCH/TORSDOF, нужные для лиганда. Vina поэтому
+    падала на каждой такой молекуле с "PDBQT parsing error: Unknown or
+    inappropriate tag found in flex residue or ligand" - до этой стадии
+    докинг просто никогда раньше не доходил из-за более ранних багов.)
 
     Параметры:
         pdb_file (str): Путь к исходному PDB файлу
@@ -90,23 +94,42 @@ def pdb_to_pdbqt(pdb_file, pdbqt_file, mgl_python, overwrite=True, silent=False,
 
     pdb_name = os.path.basename(pdb_file).split('.')[0]
 
-    pr4_py = _prepare_receptor4_path(mgl_python)
-    if not os.path.exists(pr4_py):
-        raise Exception("prepare_receptor4.py not found next to mgl_python: " + pr4_py)
+    pl4_py = _mgltools_utility_path(mgl_python, "prepare_ligand4.py")
+    if not os.path.exists(pl4_py):
+        raise Exception("prepare_ligand4.py not found next to mgl_python: " + pl4_py)
 
-    cmd_args = [mgl_python, pr4_py, '-r', pdb_file, '-o', pdbqt_file, '-A', 'checkhydrogens']
+    # prepare_ligand4.py сам делает os.chdir() в директорию входного файла и
+    # дальше работает с голым именем (см. Read(ligand_filename) в его коде) -
+    # передача полного пути в -l приводит к "<файл> does't exist", потому что
+    # после chdir относительно нового CWD такого пути уже нет. Задаём cwd сами
+    # (не полагаемся на chdir внутри скрипта) и передаём только basename;
+    # -o остаётся абсолютным - он не зависит от CWD.
+    pdb_dir_abs = os.path.dirname(os.path.abspath(pdb_file))
+    pdbqt_file_abs = os.path.abspath(pdbqt_file)
+
+    # Входные PDB уже протонированы (явные водороды, см. protonated_*.sdf и
+    # removeHs=False по всему пайплайну) - без -A, чтобы prepare_ligand4.py не
+    # трогал водороды повторно.
+    cmd_args = [mgl_python, pl4_py, '-l', os.path.basename(pdb_file), '-o', pdbqt_file_abs]
 
     try:
-        result = subprocess.run(cmd_args, capture_output=True, timeout=timeout)
+        result = subprocess.run(cmd_args, capture_output=True, timeout=timeout, cwd=pdb_dir_abs)
     except subprocess.TimeoutExpired:
         if not silent:
             print('\nTimeoutExpired:', pdb_name)
         return pdb_name
 
     if result.returncode:
+        # stderr и хвост stdout - в возвращаемое значение, а не только под
+        # silent=False: с silent=True (см. chemplus.vina.pdbqt_mpi.convert_one)
+        # текст ошибки раньше терялся полностью, и по логу докинга было не
+        # понять, чем именно prepare_ligand4.py недоволен.
+        err = result.stderr.decode("utf-8", errors="replace").strip()
+        out = result.stdout.decode("utf-8", errors="replace").strip()
+        detail = err or out[-500:]
         if not silent:
-            print('\nError:', pdb_name, "-", result.stderr.decode("utf-8").strip())
-        return pdb_name
+            print('\nError:', pdb_name, "-", detail)
+        return pdb_name + (" | " + detail if detail else "")
 
     return 1
 
@@ -346,15 +369,23 @@ def filter_pdbqt(pdbqt_dir, silent=True, delete_overnrb_pdbqt=True):
     
     for pdbqt_file in tqdm(glob.glob(pdbqt_dir + os.sep + "*.pdbqt")):
         mol_name = os.path.basename(pdbqt_file).split(".")[0]
-        
-        pdbqt_stream = open(pdbqt_file)
-        while True:
-            line = pdbqt_stream.readline()
-            if "active torsions:" in line:
-                pdbqt_stream.close()
-                break
+
+        with open(pdbqt_file) as pdbqt_stream:
+            line = next((l for l in pdbqt_stream if "active torsions:" in l), None)
+
+        if line is None:
+            # PDBQT без REMARK "active torsions:" (например, из-за prepare_ligand4.py
+            # на молекуле без ротируемых связей - см. _mgltools_utility_path). Раньше
+            # тут был `while True: readline()`, который на таком файле крутился вечно:
+            # readline() на EOF возвращает '' бесконечно, "active torsions:" в '' не
+            # найдётся никогда - один такой файл вешал весь прогон навсегда (см.
+            # историю зависания докинга на 30+ часов без единого признака ошибки).
+            # Пропускаем файл, как и в check_pdbqt_dir_rot_bonds - брак одной молекулы
+            # из тысяч не повод ронять или вешать весь докинг-прогон.
+            continue
+
         rotbonds_num = int(line.split()[1])
-        
+
         if rotbonds_num > 20:
             overnrb_pdbqt_list.append(mol_name)
             if not silent:

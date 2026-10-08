@@ -47,27 +47,112 @@ import shutil
 import subprocess
 from datetime import datetime
 from chemplus import unicore
+from chemplus.vina.mpi_pool import heartbeat_path
 
 
 def _read_job_args(job_id_file):
     """
-    Разобрать --work_dir/--sdf/Site из локального .job-файла (JSON, пишет UCC
-    при `ucc run -a`) — общая часть для get_docking_results() и
-    get_docking_progress(), обеим нужны одни и те же поля.
+    Разобрать --work_dir и --sdf/--ligs_dir из локального .job-файла (JSON,
+    пишет UCC при `ucc run -a`) — общая часть для get_docking_results()/
+    get_docking_progress()/get_scoring_progress()/get_heartbeat().
+
+    Задачи докинга (chemplus.tasks.docking) несут `--sdf`; scoring-only задачи
+    (chemplus.tasks.scoring, см. Docking/scoring_smoketest.py и возможный
+    рестарт боевой задачи без повторного докинга) несут вместо него
+    `--ligs_dir` (путь к уже готовому <sdf_name>_top_model) и вообще не имеют
+    `--sdf` — раньше это падало с 'NoneType' object has no attribute 'strip'
+    при первой же проверке прогресса такой задачи.
+
+    `--run_label`, если есть, в приоритете над обоими - это явное имя
+    результатов/heartbeat (chemplus.vina.dockscore.run_dockscore(sdf_name=...)),
+    которое сервер использовал вместо вывода из --ligs_dir. Нужен именно
+    scoring_smoketest.py: он переиспользует один и тот же --ligs_dir между
+    независимыми прогонами (чтобы не гонять докинг заново), и без run_label
+    все они делили бы одно имя heartbeat/лога - проверка прогресса нового
+    прогона показывала бы застрявшие данные от предыдущего.
+
+    sdf_name считается той же формулой, что и chemplus.vina.dockscore.
+    run_dockscore(): --run_label как есть, иначе из --sdf - basename без
+    расширения, иначе из --ligs_dir - basename пути до "_top_model".
     """
     with open(job_id_file, "r") as json_file:
         data = json.load(json_file)
 
     work_dir = None
     sdf = None
+    ligs_dir = None
+    run_label = None
     for i, arg in enumerate(data["Arguments"]):
         if arg == "--work_dir":
             work_dir = data["Arguments"][i + 1]
         if arg == "--sdf":
             sdf = data["Arguments"][i + 1]
+        if arg == "--ligs_dir":
+            ligs_dir = data["Arguments"][i + 1]
+        if arg == "--run_label":
+            run_label = data["Arguments"][i + 1]
     work_dir = work_dir.strip("'")
-    sdf = sdf.strip("'")
-    return data, work_dir, sdf
+
+    if run_label is not None:
+        sdf_name = run_label.strip("'")
+    elif sdf is not None:
+        sdf_name = os.path.basename(sdf.strip("'")).split(".")[0]
+    elif ligs_dir is not None:
+        sdf_name = os.path.basename(ligs_dir.strip("'").split("_top_model")[0])
+    else:
+        # Утилитарные задачи вроде chemplus.tasks.rename_scoring_dirs не несут
+        # ни --sdf, ни --ligs_dir, ни --run_label - у них просто нет
+        # "докинг/скоринг"-прогресса, который можно было бы посчитать. None
+        # сигнализирует вызывающему коду пропустить sdf-специфичную часть
+        # вместо падения на os.path.basename(None).
+        sdf_name = None
+
+    return data, work_dir, sdf_name
+
+
+def _fetch_heartbeat(ucc_path, site, work_dir, sdf_name, timeout):
+    """
+    Общая часть get_docking_progress()/get_scoring_progress()/get_heartbeat() -
+    скачать и разобрать heartbeat-файл задачи. Вынесена отдельно, чтобы обе
+    функции прогресса считали его имя и разбор одинаково (см.
+    chemplus.vina.mpi_pool.heartbeat_path).
+
+    Возвращает (heartbeat: dict|None, timed_out: bool).
+    """
+    heartbeat = None
+    timed_out = False
+    heartbeat_server_path = unicore.get_correct_location(site, heartbeat_path(work_dir, sdf_name))
+    tmp_dir = tempfile.mkdtemp(prefix="chemplus_heartbeat_")
+    try:
+        unicore.get_file(ucc_path, heartbeat_server_path, tmp_dir, timeout=timeout)
+        local_heartbeat = os.path.join(tmp_dir, os.path.basename(heartbeat_server_path))
+        if os.path.exists(local_heartbeat):
+            with open(local_heartbeat, encoding="utf-8", errors="replace") as f:
+                heartbeat = json.load(f)
+            heartbeat["age_s"] = time.time() - heartbeat["timestamp"]
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return heartbeat, timed_out
+
+
+def get_heartbeat(ucc_path, job_id_file, timeout=45):
+    """
+    Самостоятельный быстрый запрос heartbeat-файла задачи (без листинга
+    директорий и без скачивания логов - в отличие от get_docking_progress()/
+    get_scoring_progress()). Нужен, чтобы понять, в какой стадии сейчас задача
+    (докинг/конвертация или один из 5 методов скоринга - см. "stage" в
+    heartbeat), и вызвать только нужную из двух функций прогресса, а не обе
+    сразу - см. print_progress() в check_results.py.
+
+    Возвращает (heartbeat: dict|None, timed_out: bool) - как _fetch_heartbeat().
+    """
+    data, work_dir, sdf_name = _read_job_args(job_id_file)
+    site = data["Site"]
+    return _fetch_heartbeat(ucc_path, site, work_dir, sdf_name, timeout)
 
 
 def get_docking_results(ucc_path, job_id_file, output_dir="."):
@@ -99,20 +184,36 @@ def get_docking_results(ucc_path, job_id_file, output_dir="."):
     if "exit code" not in status:
         return "Job status: " + status
 
-    data, work_dir, sdf = _read_job_args(job_id_file)
+    data, work_dir, sdf_name = _read_job_args(job_id_file)
 
     dockscore_file = work_dir + "/dockscore.csv"
     dockscore_file = unicore.get_correct_location(data["Site"], dockscore_file)
-    sdf_docked_file = work_dir + "/" + os.path.basename(sdf).split(".")[0] + "_docked.sdf.gz"
-    sdf_docked_file = unicore.get_correct_location(data["Site"], sdf_docked_file)
-    
-    unicore.get_file(ucc_path, dockscore_file, data["Output"])
-    unicore.get_file(ucc_path, sdf_docked_file, data["Output"])
+    try:
+        # dockscore.csv может не существовать - например, для утилитарных задач
+        # (chemplus.tasks.rename_scoring_dirs и т.п.), которые вообще не пишут
+        # dockscore.csv, но всё равно проверяются этой же функцией через
+        # Docking/check_results.py. Не даём отсутствию файла обрушить всю
+        # функцию - stdout/stderr (ниже) всё равно самое важное для таких задач.
+        unicore.get_file(ucc_path, dockscore_file, output_dir)
+    except Exception:
+        pass
+
+    if sdf_name is not None:
+        # У scoring-only задач (chemplus.tasks.scoring) нет своего "_docked.sdf.gz" -
+        # докинг уже был посчитан раньше отдельной задачей. У утилитарных задач
+        # (sdf_name=None - нет ни --sdf, ни --ligs_dir, ни --run_label) такого
+        # файла и подавно нет - пропускаем целиком, а не гадаем по None.
+        sdf_docked_file = work_dir + "/" + sdf_name + "_docked.sdf.gz"
+        sdf_docked_file = unicore.get_correct_location(data["Site"], sdf_docked_file)
+        try:
+            unicore.get_file(ucc_path, sdf_docked_file, output_dir)
+        except Exception:
+            pass
     unicore.get_job_out(ucc_path, job_id_file, output_dir)
     return status
 
 
-def get_docking_progress(ucc_path, job_id_file, log_tail_lines=15, timeout=45):
+def get_docking_progress(ucc_path, job_id_file, log_tail_lines=15, timeout=45, heartbeat=None):
     """
     Прогресс докинга ДО завершения задачи — сколько молекул уже задокировано
     из скольких, плюс хвост лога. В отличие от get_docking_results(), не ждёт
@@ -140,10 +241,15 @@ def get_docking_progress(ucc_path, job_id_file, log_tail_lines=15, timeout=45):
         ucc_path (str): Путь к UCC (UNICORE Command Client)
         job_id_file (str): Файл ID задачи (.job, тот же что для get_job_status)
         log_tail_lines (int): Сколько последних строк лога вернуть в log_tail
-        timeout (float): Секунд на КАЖДЫЙ из двух запросов к кластеру (ls
-                        _pdbqt и get-file лога). ucc.bat иногда отвечает
-                        медленно или не отвечает вовсе — без таймаута
+        timeout (float): Секунд на КАЖДЫЙ из запросов к кластеру (ls _pdbqt,
+                        get-file лога, get-file heartbeat). ucc.bat иногда
+                        отвечает медленно или не отвечает вовсе — без таймаута
                         subprocess.run висит бесконечно и вешает весь скрипт.
+        heartbeat (dict|None): Уже скачанный heartbeat (см. get_heartbeat()) -
+                        если передан, повторно не скачивается. Нужен
+                        check_results.py, который сначала смотрит heartbeat,
+                        чтобы решить, звать get_docking_progress() или
+                        get_scoring_progress(), и не хочет скачивать его дважды.
 
     Возвращает:
         dict:
@@ -159,6 +265,17 @@ def get_docking_progress(ucc_path, job_id_file, log_tail_lines=15, timeout=45):
                              уложился в timeout — это значит "кластер сейчас не
                              отвечает", а не "докинг ещё не начался" (done/total
                              в этом случае могут быть занижены или отсутствовать).
+            heartbeat (dict|None): Содержимое work_dir/heartbeat.txt (см.
+                                   chemplus.vina.mpi_pool.write_heartbeat), если
+                                   файл удалось скачать - "stage" (pdb2pdbqt/
+                                   docking), "done"/"total" на момент записи,
+                                   "age_s" (сколько секунд назад обновлялся -
+                                   главный индикатор "жив ли процесс", в отличие
+                                   от done/total из лога это обновляется даже
+                                   если реального прогресса нет), опционально
+                                   "error"/"finished". None, если heartbeat-файла
+                                   ещё нет (старая задача без него) или скачать
+                                   не удалось.
 
     Пример:
         p = get_docking_progress(ucc_path, job_id_file)
@@ -168,9 +285,8 @@ def get_docking_progress(ucc_path, job_id_file, log_tail_lines=15, timeout=45):
     Каждый вызов — обращение к кластеру через ucc ls/get-file (сеть + авторизация),
     не годится для частого автоматического опроса — вызывай по требованию.
     """
-    data, work_dir, sdf = _read_job_args(job_id_file)
+    data, work_dir, sdf_name = _read_job_args(job_id_file)
     site = data["Site"]
-    sdf_name = os.path.basename(sdf).split(".")[0]
     timed_out = False
 
     pdbqt_dir = unicore.get_correct_location(site, work_dir + "/" + sdf_name + "_pdbqt")
@@ -205,7 +321,91 @@ def get_docking_progress(ucc_path, job_id_file, log_tail_lines=15, timeout=45):
     done = sum(1 for line in log_content if line.strip().startswith("Processor"))
     log_tail = log_content[-log_tail_lines:]
 
-    return {"done": done, "total": total, "log_tail": log_tail, "timed_out": timed_out}
+    if heartbeat is None:
+        heartbeat, hb_timed_out = _fetch_heartbeat(ucc_path, site, work_dir, sdf_name, timeout)
+        timed_out = timed_out or hb_timed_out
+
+    return {"done": done, "total": total, "log_tail": log_tail, "timed_out": timed_out, "heartbeat": heartbeat}
+
+
+def get_scoring_progress(ucc_path, job_id_file, method=None, log_tail_lines=15, timeout=45, heartbeat=None):
+    """
+    Прогресс скоринга (NNScore2/RF-Score4/OnionNet2/PLANET/PIGNet2) - аналог
+    get_docking_progress(), но для стадии ПОСЛЕ докинга (chemplus.vina.
+    dockscore.run_dockscore(), см. chemplus.vina.scoring_mpi). Без этой функции
+    check_results.py показывал бы застывший на моменте завершения докинга лог,
+    хотя задача уже часами считает скоринг — именно так и выглядела "зависшая"
+    задача при разборе (лог докинга не менялся, а реальный прогресс шёл в
+    file'ах скоринга, которые никто раньше не проверял программно).
+
+    Как считается:
+        Числитель — как и в докинге, число строк "Processor N\t: ..." в логе
+        НУЖНОГО метода (<sdf_name>_<method>_log.txt, пишет chemplus.vina.
+        scoring_mpi). Знаменатель — количество файлов в <sdf_name>_top_model/
+        (тот же набор молекул кормит все 5 методов скоринга — не нужно 5
+        отдельных ls на одно и то же).
+
+        Какой метод проверять, если не передан явно (method=None) — берётся
+        из текущего "stage" в heartbeat ("scoring:planet" -> "planet"); если
+        heartbeat недоступен или стадия ещё не скоринговая — по умолчанию
+        "nn2" (первый метод в цепочке).
+
+    Параметры:
+        ucc_path, job_id_file, log_tail_lines, timeout — как у
+                        get_docking_progress().
+        method (str|None): Какой из 5 методов проверять явно (nn2/rf4/onion/
+                        planet/pignet2). None — определить по heartbeat.
+        heartbeat (dict|None): Уже скачанный heartbeat — см. get_docking_progress().
+
+    Возвращает:
+        dict с теми же ключами, что get_docking_progress() (done, total,
+        log_tail, timed_out, heartbeat), плюс "method" — какой метод в итоге
+        проверялся.
+    """
+    data, work_dir, sdf_name = _read_job_args(job_id_file)
+    site = data["Site"]
+    timed_out = False
+
+    if heartbeat is None:
+        heartbeat, hb_timed_out = _fetch_heartbeat(ucc_path, site, work_dir, sdf_name, timeout)
+        timed_out = timed_out or hb_timed_out
+
+    if method is None:
+        stage = heartbeat.get("stage") if heartbeat else None
+        method = stage.split(":", 1)[1] if stage and stage.startswith("scoring:") else "nn2"
+
+    total = None
+    top_model_dir = unicore.get_correct_location(site, work_dir + "/" + sdf_name + "_top_model")
+    try:
+        listing = unicore.ls_dir(ucc_path, top_model_dir, timeout=timeout)
+        total = sum(1 for line in listing.splitlines()
+                   if line[:1] == "-" and line.rstrip().endswith(".pdbqt"))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except Exception:
+        pass
+
+    log_content = []
+    log_server_path = unicore.get_correct_location(site, work_dir + "/" + sdf_name + "_" + method + "_log.txt")
+    tmp_dir = tempfile.mkdtemp(prefix="chemplus_progress_")
+    try:
+        unicore.get_file(ucc_path, log_server_path, tmp_dir, timeout=timeout)
+        local_log = os.path.join(tmp_dir, os.path.basename(log_server_path))
+        if os.path.exists(local_log):
+            with open(local_log, encoding="utf-8", errors="replace") as f:
+                log_content = f.read().splitlines()
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    done = sum(1 for line in log_content if line.strip().startswith("Processor"))
+    log_tail = log_content[-log_tail_lines:]
+
+    return {"method": method, "done": done, "total": total, "log_tail": log_tail,
+            "timed_out": timed_out, "heartbeat": heartbeat}
 
 
 def unicore_dock(ucc_path, site_name, server_executable, server_work_dir, cpu_count,

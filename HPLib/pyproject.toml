@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hplib"
+version = "0.1.0"
+authors = [
+  { name = "Mikita Kuryanovich" },
+]
+description = "High-Performance screening & docking Lib: распределённый молекулярный докинг на HPC-кластере (UNICORE + MPI, консенсус нескольких скоринговых функций) + локальные физхим/ADMET-фильтры и сравнение с референсными препаратами."
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "pandas",
+    "numpy",
+    "requests",
+]
+
+[project.optional-dependencies]
+# hplib.screening: физхим-дескрипторы, фильтры, графики, сравнение с референсными препаратами.
+screening = [
+    "rdkit",
+    "tqdm",
+    "joblib",
+    "matplotlib",
+    "seaborn",
+    "scipy",
+]
+# hplib.screening.admet: ADMET-предсказания (~1 ГБ моделей, скачиваются при первом запуске).
+admet = [
+    "admet-ai",
+]
+# hplib.vina/*_mpi.py, hplib.tasks.*: код, который реально исполняется на HPC-узлах
+# (MPI-пул воркеров). mpi4py требует установленный MPI-рантайм (OpenMPI/MPICH) -
+# на кластере он уже есть, локально ставить не нужно, если MPI-модули не используешь.
+cluster = [
+    "mpi4py",
+]
+all = ["hplib[screening,admet,cluster]"]
+
+[project.urls]
+"Repository" = "https://github.com/nikryan-cpu/HeteroEncoder"
+
+[tool.hatch.build]
+ignore-vcs = true

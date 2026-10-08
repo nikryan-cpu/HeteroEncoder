@@ -8,11 +8,18 @@ MyDocking_parallel.py (несколько сайтов одновременно)
 
 import glob
 import os
-import re
 import shutil
 import subprocess
+import sys
 import time
-from datetime import datetime
+
+# core/ лежит в корне репозитория (на уровень выше Docking/). Считаем путь
+# сами, а не полагаемся на то, что settings.py импортировали раньше, — этот
+# модуль зовут и из MyDocking.py, и из gui/runner.py, и порядок там разный.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from core import runs as _runs  # noqa: E402
 
 
 def test_ucc(ucc_path):
@@ -112,35 +119,55 @@ def fix_mgltools(ucc_path, site_name, probe_dir, server_executable):
 
 
 # UCC называет вывод по UUID задачи, который выдаёт сервер, поэтому файлы
-# нельзя заставить перезаписываться. Вместо этого каждый запуск получает
-# свою папку results/<дата>_<время>/ — и вывод, и результаты лежат вместе.
-RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+# нельзя заставить перезаписываться. Вместо этого каждый запуск получает свою
+# папку — и вывод, и результаты лежат вместе. Сама механика папок запусков
+# теперь общая для всего проекта и живёт в core/runs.py; здесь остались тонкие
+# обёртки, чтобы MyDocking.py / MyDocking_parallel.py / check_results.py /
+# gui/runner.py не переписывались.
+STAGE = "dock_cluster"
+
+# Оставлено для совместимости: на этот шаблон ссылались внешние скрипты.
+RUN_DIR_RE = _runs.RUN_ID_RE
 
 
-def new_run_dir(local_work_dir):
-    """Создаёт results/<ГГГГ-ММ-ДД_ЧЧ-ММ-СС>/ под текущий запуск."""
-    name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    path = os.path.join(local_work_dir, name)
-    os.makedirs(path, exist_ok=True)
-    return path
+def new_docking_run(label=None, params=None, gui_job_id=None, inputs=None):
+    """Новый запуск докинга как объект Run — с run.json, входами и выходами.
+
+    Предпочтительный способ: через него запуск попадает в общий список
+    runs/ и в граф GUI. new_run_dir() ниже — упрощённая версия для старого
+    кода, которому нужен только путь.
+    """
+    return _runs.new_run(STAGE, params=params, label=label,
+                         gui_job_id=gui_job_id, inputs=inputs)
 
 
-def list_run_dirs(local_work_dir):
-    """Папки запусков, от свежих к старым."""
-    if not os.path.isdir(local_work_dir):
-        return []
-    dirs = [os.path.join(local_work_dir, n) for n in os.listdir(local_work_dir)
-            if RUN_DIR_RE.match(n) and os.path.isdir(os.path.join(local_work_dir, n))]
-    return sorted(dirs, reverse=True)
+def new_run_dir(local_work_dir=None):
+    """Путь к папке нового запуска (совместимость со старым кодом).
+
+    local_work_dir игнорируется: место запусков задаёт core/paths.py, а не
+    вызывающий. Параметр оставлен, чтобы не менять существующие вызовы.
+    """
+    return new_docking_run().dir
 
 
-def prune_old_runs(local_work_dir, keep):
-    """Удаляет папки запусков старше последних `keep`."""
-    old = list_run_dirs(local_work_dir)[keep:]
-    for path in old:
-        shutil.rmtree(path, ignore_errors=True)
-    if old:
-        print(f"[*] Удалено старых запусков: {len(old)} (оставлено последних {keep})")
+def list_run_dirs(local_work_dir=None):
+    """Папки запусков докинга, от свежих к старым (включая старые
+    Docking/results/<дата> — см. core/paths.py: LEGACY_RUN_ROOTS)."""
+    return [r.dir for r in _runs.list_runs(STAGE)]
+
+
+def prune_old_runs(local_work_dir=None, keep=5):
+    """Чистит служебный вывод UCC в запусках старше последних `keep`.
+
+    РЕЗУЛЬТАТЫ НЕ УДАЛЯЮТСЯ. Раньше эта функция делала shutil.rmtree по всей
+    папке запуска — вместе с dockscore.csv и *_docked.sdf.gz, — хотя и
+    комментарий в settings.py, и Docking/README.md обещали обратное. Теперь
+    удаляются только .properties/.stdout/.u, см. core/runs.py.
+    """
+    n, total = _runs.prune_runs(STAGE, keep)
+    if n:
+        print(f"[*] Убрано служебных файлов UCC: {n} ({total / 1024:.0f} КБ); "
+              f"результаты старых запусков сохранены")
 
 
 def print_last_stderr(run_dir, tail_lines=40):

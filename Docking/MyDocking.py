@@ -23,11 +23,28 @@ from chemplus.unicore import get_job_status
 from settings import (UCC_PATH, SITE_NAME, SERVER_EXECUTABLE, SERVER_WORK_DIR,
                       SERVER_PYTHONPATH, CPU_COUNT, LOCAL_WORK_DIR, PROBE_DIR,
                       KEEP_RUNS, LOCAL_RECEPTOR, LOCAL_PDB_RECEPTOR, LOCAL_CONFIG,
-                      LOCAL_SDF, resources_for)
+                      LOCAL_SDF, resources_for, server_run_dir)
 
 # Шаги запуска (проверка UCC/MGLTools, папки запусков, диагностика падений)
 # общие с MyDocking_parallel.py — вынесены в docking_common.py.
-from docking_common import test_ucc, fix_mgltools, new_run_dir, prune_old_runs, print_last_stderr
+from docking_common import (test_ucc, fix_mgltools, new_docking_run,
+                            prune_old_runs, print_last_stderr)
+
+
+def _register_outputs(run, run_dir):
+    """Записывает скачанные файлы в run.json как выходы запуска.
+
+    Из этого списка граф в GUI берёт пути, когда соединяет выход докинга со
+    входом агрегации, и его же никогда не трогает уборка (core/runs.py).
+    """
+    import glob as _glob
+    dockscore = os.path.join(run_dir, "dockscore.csv")
+    if os.path.exists(dockscore):
+        run.add_output("dockscore", dockscore, type="csv_dockscore")
+    for posed in _glob.glob(os.path.join(run_dir, "*_docked.sdf.gz")):
+        run.add_output("poses", posed, type="sdf_docked")
+        break
+
 
 # ============================================================
 # ОСНОВНОЙ ЗАПУСК С ЛОГИРОВАНИЕМ
@@ -43,12 +60,24 @@ def run_docking_with_progress():
     print(f"   Лиганды:  {LOCAL_SDF}")
     print(f"   Конфиг:   {LOCAL_CONFIG}")
 
-    # Каждый запуск пишет в свою папку results/<дата>_<время>/ — вывод UCC
-    # и результаты докинга лежат вместе и не смешиваются между запусками.
+    # Каждый запуск пишет в свою папку runs/dock_cluster/<дата>_<время>/ —
+    # вывод UCC и результаты докинга лежат вместе и не смешиваются между
+    # запусками. Рядом run.json: чем, из чего и с какими параметрами получено.
     os.makedirs(LOCAL_WORK_DIR, exist_ok=True)
-    prune_old_runs(LOCAL_WORK_DIR, KEEP_RUNS)  # до создания новой папки, чтобы она точно уцелела
-    run_dir = new_run_dir(LOCAL_WORK_DIR)
+    prune_old_runs(keep=KEEP_RUNS)  # до создания новой папки, чтобы она точно уцелела
+    run = new_docking_run(
+        params={"site_name": SITE_NAME, "cpu_count": CPU_COUNT, "sdf": LOCAL_SDF},
+        inputs={"sdf": LOCAL_SDF, "receptor": LOCAL_RECEPTOR, "config": LOCAL_CONFIG},
+    )
+    run_dir = run.dir
+
+    # Своя папка и НА КЛАСТЕРЕ. Раньше сюда шёл общий SERVER_WORK_DIR, и задача
+    # писала dockscore.csv вместе со всеми промежуточными папками скоринга в
+    # одну директорию на все запуски — второй затирал первый ещё до скачивания.
+    server_dir = server_run_dir(run.id)
+    run.set_cluster(site_name=SITE_NAME, server_work_dir=server_dir, cpu_count=CPU_COUNT)
     print(f"   Результаты: {run_dir}")
+    print(f"   Папка на кластере: {server_dir}")
     print("-" * 60)
 
     # 1. Проверка UCC
@@ -70,7 +99,7 @@ def run_docking_with_progress():
             ucc_path=UCC_PATH,
             site_name=SITE_NAME,
             server_executable=SERVER_EXECUTABLE,
-            server_work_dir=SERVER_WORK_DIR,
+            server_work_dir=server_dir,
             cpu_count=CPU_COUNT,
             local_work_dir=run_dir,
             local_receptor=LOCAL_RECEPTOR,
@@ -78,14 +107,16 @@ def run_docking_with_progress():
             local_config=LOCAL_CONFIG,
             local_sdf=LOCAL_SDF,
             sync=False,  # ← АСИНХРОННЫЙ РЕЖИМ для мониторинга
-            rewrite=False,  # переиспользуем уже сконвертированные PDB/PDBQT (докинг всё равно пересчитается: _docked пуст)
+            rewrite=True,  # форсируем переконвертацию PDB/PDBQT из нового SDF
             pythonpath=SERVER_PYTHONPATH,  # своя копия chemplus перекрывает общую
         )
         print(f"[+] Задача принята в очередь")
         print(f"    ID задачи: {os.path.basename(job_id_file)}")
         print(f"    Папка запуска: {run_dir}")
+        run.set_cluster(job_file=job_id_file)
     except Exception as e:
         print(f"[-] Ошибка при отправке: {e}")
+        run.finish("error", error=e)
         sys.exit(1)
 
     # 3. Мониторинг статуса
@@ -135,8 +166,11 @@ def run_docking_with_progress():
         print(f"[+] Результаты сохранены в: {run_dir}")
         print(f"   - dockscore.csv (энергии связывания)")
         print(f"   - *_docked.sdf.gz (позы лигандов)")
+        _register_outputs(run, run_dir)
     except Exception as e:
         print(f"[-] Ошибка при скачивании: {e}")
+
+    run.finish("error" if failed else "done")
 
     # При ненулевом exit code сам код ничего не объясняет — причина всегда
     # в stderr задачи, поэтому печатаем его хвост сразу.
@@ -146,5 +180,36 @@ def run_docking_with_progress():
     print(f"\n[DONE] Общее время: {time.time() - start:.0f} сек")
     print("=" * 60)
 
+def _parse_args():
+    """Разбор аргументов нужен не ради опций, а ради БЕЗОПАСНОСТИ.
+
+    Раньше скрипт не смотрел на argv вовсе, поэтому `python MyDocking.py --help`
+    не печатал справку, а молча начинал настоящий запуск: создавал папку
+    запуска, слал пробную задачу MGLTools на кластер и ставил докинг в очередь.
+    Любой инструмент, который опрашивает точки входа ключом --help (а так
+    делают и линтеры, и автотесты), отправлял задачи на SKIF.
+    """
+    import argparse
+    p = argparse.ArgumentParser(
+        description="Докинг на кластере SKIF через UNICORE. Все настройки — "
+                    "в Docking/settings.py, аргументов у скрипта нет.",
+        epilog="Отправка задачи: python MyDocking.py\n"
+               "Докачать результаты позже: python check_results.py",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dry-run", action="store_true",
+                   help="показать, что будет отправлено, и выйти, ничего не запуская")
+    return p.parse_args()
+
+
 if __name__ == "__main__":
+    _args = _parse_args()
+    if _args.dry_run:
+        _nodes, _per_node = resources_for()
+        print("Сухой прогон — ничего не отправлено.")
+        print(f"   Кластер : {SITE_NAME}")
+        print(f"   CPU     : {CPU_COUNT} ({_nodes} узла(ов) x {_per_node})")
+        print(f"   Рецептор: {LOCAL_RECEPTOR}")
+        print(f"   Лиганды : {LOCAL_SDF}")
+        print(f"   Конфиг  : {LOCAL_CONFIG}")
+        sys.exit(0)
     run_docking_with_progress()
