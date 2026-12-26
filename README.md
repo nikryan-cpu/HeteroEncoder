@@ -30,9 +30,9 @@ The [encoder](ML/src/model.py) combines a GRU representation of the input string
 The [supervised objective](ML/src/train.py) combines next-token cross-entropy with a weighted KL divergence. With $T$ denoting the set of non-padding target positions in a batch and $B$ the batch size, the loss is
 
 $$
-\mathcal L =
--\frac{1}{|T|}\sum_{(i,t)\in T}\log p_\theta(x_{i,t}\mid x_{i,<t},z_i,c_i)
-+\frac{\beta}{B}\sum_{i=1}^{B}D_{\mathrm{KL}}\big(q_\phi(z_i\mid x_i,d_i)\,\|\,\mathcal N(0,I)\big).
+\mathcal{L} =
+-\frac{1}{|T|}\sum_{(i,t)\in T}\log p_\theta(x_{i,t}\mid x_{i, \lt t},z_i,c_i)
++\frac{\beta}{B}\sum_{i=1}^{B}D_{\mathrm{KL}}\big(q_\phi(z_i\mid x_i,d_i) \,\|\, \mathcal{N}(0,I)\big).
 $$
 
 Here $d_i$ denotes the descriptors and $c_i$ the decoder condition. The default KL weight is $\beta=0.005$. The implementation averages the reconstruction term over tokens and the KL term over examples, so the reported loss is a weighted training objective.
